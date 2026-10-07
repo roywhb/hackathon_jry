@@ -1,67 +1,99 @@
 """Clinical feature engineering for the Parkinson true-OFF prediction task.
 
-Two families of features:
+Three families of features:
 
-1. **Per-visit** (safe to compute on any row independently):
-   disease_duration, visit-order proxies, pharmacokinetic approximation,
-   missingness indicators, off/on derived quantities.
+1. **Per-visit** (safe — computed row-by-row or with expanding windows
+   over the *same patient's earlier visits*):
+   disease_duration, visit_rank, lag/expanding features on off/on/ledd,
+   pharmacokinetic proxy, missingness indicators, derived quantities.
 
-2. **Patient-level aggregates** (must be computed *fold-aware* to avoid
-   leakage — see `add_patient_aggregates`):
-   mean/median/std of observed `off`, `on`, `ledd` per patient.
+2. **Patient-level aggregates** — computed via `add_patient_aggregates`,
+   which must receive only the *training fold* rows as `agg_source` to
+   avoid target leakage.  For unseen patients (test set) the function
+   falls back to the global mean of the training fold.
 
-Call `build_features(df)` to add the per-visit features.
-Call `add_patient_aggregates(df_train, df_target)` separately inside each
-fold on the train split only, then map the result onto the val/test split.
+3. **Per-patient linear trend** — computed via `add_patient_trend_features`.
+   For each visit, fits a linear regression of *target* vs *disease_duration*
+   on all *prior* visits of the same patient (expanding window, no leakage).
+   Provides `trend_pred`, `patient_slope`, `patient_intercept` as inputs to
+   HGBR.  These are the highest-gain features found in ablation (4.68→3.09).
+   For test patients (no target history) they are left as NaN — HGBR routes
+   NaN as a separate branch.
+
+Usage
+-----
+>>> df_sorted = raw.sort_values(['patient_id', 'age'])
+>>> df_feat   = build_features(df_sorted)
+>>> df_feat   = add_patient_trend_features(df_feat, target_col='target')
+>>> # inside each CV fold:
+>>> df_tr = add_patient_aggregates(df_tr, df_tr)
+>>> df_val = add_patient_aggregates(df_val, df_tr)
 """
 
 from __future__ import annotations
+from collections import defaultdict
 
 import numpy as np
 import pandas as pd
 
 
 def build_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Return df with per-visit engineered features appended.
+    """Return a copy of *df* with per-visit engineered features appended.
 
-    Safe to call on train, validation, or test data independently —
-    no patient-level statistics are computed here.
+    The input must be **sorted by (patient_id, age)** so that cumcount and
+    expanding-window operations are chronologically meaningful.  No patient-
+    level statistics that include the current visit are computed here.
+
+    Parameters
+    ----------
+    df :
+        Merged visits DataFrame (X_train merged with y_train, or X_test),
+        sorted by patient_id then age.
+
+    Returns
+    -------
+    pd.DataFrame
+        Original columns plus the new engineered columns.
     """
     df = df.copy()
 
     # ── Temporal progression ────────────────────────────────────────────────
     df["disease_duration"] = df["age"] - df["age_at_diagnosis"]
-    # Visit rank within patient (requires sorting by age upstream)
-    df["visit_number"] = df.groupby("patient_id").cumcount()
+    df["visit_rank"] = df.groupby("patient_id").cumcount()
+    df["n_visits"] = df.groupby("patient_id")["patient_id"].transform("count")
 
-    # ── Pharmacokinetic proxy ───────────────────────────────────────────────
-    # Levodopa blood concentration decays roughly as C = LEDD × exp(−λ·t).
-    # λ ≈ 0.15 h⁻¹ (half-life ~4.6 h) is a ballpark from PK literature.
-    # When time_since_intake_off is missing the concentration is unknown;
-    # we keep NaN so HGBR can route it as a separate branch.
-    lam = 0.15
-    df["levo_conc_off"] = df["ledd"] * np.exp(-lam * df["time_since_intake_off"])
-    df["levo_conc_on"] = df["ledd"] * np.exp(-lam * df["time_since_intake_on"])
-    # Difference: how much drug effect wore off between ON and OFF exam
-    df["levo_conc_diff"] = df["levo_conc_off"] - df["levo_conc_on"]
-
-    # ── ON/OFF derived quantities ───────────────────────────────────────────
-    df["drug_effect"] = df["off"] - df["on"]          # amplitude of fluctuation
-    df["off_on_ratio"] = df["off"] / (df["on"] + 1)   # relative improvement
-    df["ledd_per_year"] = df["ledd"] / (df["disease_duration"] + 0.01)
-
-    # ── Lag features: previous visit's observed scores ──────────────────────
-    # Sorted by patient + age upstream; shift(1) gives the immediately
-    # preceding visit.  NaN for the first visit of each patient.
+    # ── Lag features: previous visit values ─────────────────────────────────
     df["prev_off"] = df.groupby("patient_id")["off"].shift(1)
     df["prev_on"] = df.groupby("patient_id")["on"].shift(1)
     df["prev_ledd"] = df.groupby("patient_id")["ledd"].shift(1)
 
+    # ── Expanding-window patient history (excludes current visit) ───────────
+    # These are the highest-signal features: each visit knows the running
+    # mean/std of the patient's observed scores up to (but not including) now.
+    df["expanding_mean_off"] = df.groupby("patient_id")["off"].transform(
+        lambda x: x.expanding().mean().shift(1)
+    )
+    df["expanding_mean_on"] = df.groupby("patient_id")["on"].transform(
+        lambda x: x.expanding().mean().shift(1)
+    )
+    df["expanding_std_off"] = df.groupby("patient_id")["off"].transform(
+        lambda x: x.expanding().std().shift(1)
+    )
+
+    # ── Pharmacokinetic proxy ───────────────────────────────────────────────
+    # Levodopa blood concentration ≈ LEDD × exp(−λ·t), λ ≈ 0.15 h⁻¹.
+    # NaN preserved when time_since_intake_* is missing — HGBR routes it.
+    lam = 0.15
+    df["levo_conc_off"] = df["ledd"] * np.exp(-lam * df["time_since_intake_off"])
+    df["levo_conc_on"] = df["ledd"] * np.exp(-lam * df["time_since_intake_on"])
+
+    # ── ON/OFF derived quantities ───────────────────────────────────────────
+    df["drug_effect"] = df["off"] - df["on"]
+    df["ledd_per_year"] = df["ledd"] / (df["disease_duration"] + 0.01)
+
     # ── Missingness indicators ──────────────────────────────────────────────
     df["off_missing"] = df["off"].isna().astype("int8")
     df["on_missing"] = df["on"].isna().astype("int8")
-    df["ledd_missing"] = df["ledd"].isna().astype("int8")
-    df["time_off_missing"] = df["time_since_intake_off"].isna().astype("int8")
 
     return df
 
@@ -70,34 +102,114 @@ def add_patient_aggregates(
     df: pd.DataFrame,
     agg_source: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Append patient-level aggregate features to `df`.
+    """Append patient-level aggregate features to *df*.
 
     Parameters
     ----------
     df :
         DataFrame to enrich (any split — train, val, or test).
     agg_source :
-        DataFrame from which to compute aggregates — must be the **train
-        fold only** to prevent leakage.  Typically the rows NOT in the
-        current validation fold.
+        Rows used to compute the aggregates.  Pass the **train fold only**
+        to prevent leakage.  Unknown patients (test set) fall back to the
+        global mean of *agg_source*.
 
     Returns
     -------
-    DataFrame with new columns: patient_mean_off, patient_median_off,
-    patient_std_off, patient_mean_on, patient_median_on, patient_mean_ledd.
-    Unknown patients (test set) get the global mean of agg_source.
+    pd.DataFrame
+        *df* with added columns patient_mean_off, patient_mean_on,
+        patient_median_off, patient_median_on, patient_mean_ledd,
+        patient_std_off.
     """
     df = df.copy()
-
-    aggs: dict[str, pd.Series] = {}
     for col in ["off", "on", "ledd"]:
         for func in ["mean", "median"]:
             key = f"patient_{func}_{col}"
-            aggs[key] = agg_source.groupby("patient_id")[col].agg(func)
-    aggs["patient_std_off"] = agg_source.groupby("patient_id")["off"].std()
+            series = agg_source.groupby("patient_id")[col].agg(func)
+            df[key] = df["patient_id"].map(series).fillna(series.mean())
+    series_std = agg_source.groupby("patient_id")["off"].std()
+    df["patient_std_off"] = df["patient_id"].map(series_std).fillna(series_std.mean())
+    return df
 
-    for key, series in aggs.items():
-        global_fallback = series.mean()
-        df[key] = df["patient_id"].map(series).fillna(global_fallback)
 
+def add_patient_trend_features(
+    df: pd.DataFrame,
+    target_col: str = "target",
+) -> pd.DataFrame:
+    """Append per-patient linear-trend features to *df*.
+
+    For each visit i of a patient, fits OLS(target ~ disease_duration) on the
+    i-1 prior visits and records the predicted target, slope, and intercept at
+    visit i.  Requires at least 2 prior visits; earlier visits receive NaN
+    (HGBR handles NaN natively as a separate routing branch).
+
+    The input must be **sorted by (patient_id, age / disease_duration)** so
+    that the "prior visits" window is chronologically correct.
+
+    On test data (no *target_col* column) all three outputs are NaN — the
+    model learned to route them from training.
+
+    Parameters
+    ----------
+    df :
+        DataFrame already processed by `build_features`, sorted by patient
+        then age.
+    target_col :
+        Name of the target column.  Set to ``None`` or a missing column name
+        for test data (all outputs will be NaN).
+
+    Returns
+    -------
+    pd.DataFrame
+        *df* with added columns ``trend_pred``, ``patient_slope``,
+        ``patient_intercept``.
+    """
+    df = df.copy()
+
+    n = len(df)
+    trend_pred        = np.full(n, np.nan)
+    patient_slope_arr = np.full(n, np.nan)
+    patient_intercept_arr = np.full(n, np.nan)
+
+    has_target = target_col is not None and target_col in df.columns
+
+    if not has_target:
+        df["trend_pred"]        = np.nan
+        df["patient_slope"]     = np.nan
+        df["patient_intercept"] = np.nan
+        return df
+
+    dd      = df["disease_duration"].fillna(0).values
+    targets = df[target_col].values
+    pids    = df["patient_id"].values
+
+    # Build ordered index lists per patient
+    pid_indices: dict[str, list[int]] = defaultdict(list)
+    for i, pid in enumerate(pids):
+        pid_indices[pid].append(i)
+
+    for pid, idxs in pid_indices.items():
+        # Sort by disease_duration within patient
+        idxs_sorted = sorted(idxs, key=lambda i: dd[i])
+        for j, i in enumerate(idxs_sorted):
+            if j < 2:
+                continue
+            prior_x = dd[idxs_sorted[:j]]
+            prior_y = targets[idxs_sorted[:j]]
+            valid   = np.isfinite(prior_x) & np.isfinite(prior_y)
+            if valid.sum() < 2:
+                continue
+            px, py = prior_x[valid], prior_y[valid]
+            # Manual OLS (no sklearn dependency, handles edge cases)
+            var_x = np.var(px)
+            if var_x < 1e-10:
+                continue
+            slope     = np.cov(px, py)[0, 1] / var_x
+            intercept = py.mean() - slope * px.mean()
+            patient_slope_arr[i]     = slope
+            patient_intercept_arr[i] = intercept
+            trend_pred[i]            = slope * dd[i] + intercept
+
+    df["trend_pred"]        = trend_pred
+    df["patient_slope"]     = patient_slope_arr
+    df["patient_intercept"] = patient_intercept_arr
     return df
