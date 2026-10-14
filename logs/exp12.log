@@ -1,0 +1,38 @@
+Features after build_rich_features: 49
+  fold train=0.3983  val=5.5136  ratio=13.84
+  fold train=0.4117  val=5.6448  ratio=13.71
+  fold train=0.4229  val=5.3319  ratio=12.61
+  fold train=0.4051  val=5.3935  ratio=13.31
+  fold train=0.4061  val=5.4574  ratio=13.44
+
+OOF RMSE: 5.4693  |  gap ratio: 13.38x
+
+Model                                                     RMSE
+---------------------------------------------------------------
+09 linear trend                                           3.09
+11 rich temporal + quadratic                              2.25
+12 + patient/rater target encoding (THIS)               5.4693
+
++--------------------------------- Login to Skore Hub ---------------------------------+
+|                                                                                      |
+|                        Successfully logged in, using API key.                        |
+|                                                                                      |
++--------------------------------------------------------------------------------------+
+
+
+
+
+
+
+  Putting 12_target_encoding 0:02:30
+Consult your report at 
+https://skore.probabl.ai/JRY/bobathon-esilv/cross-validations/66885
+
+Report pushed: 12_target_encoding
+Submission: submissions/12_target_encoding.csv (11013 rows)
+   Index     target
+0     66  18.405757
+1     67  26.108280
+2     68  23.435984
+3     69  27.599967
+4     70  26.931931
