@@ -213,3 +213,105 @@ def add_patient_trend_features(
     df["patient_slope"]     = patient_slope_arr
     df["patient_intercept"] = patient_intercept_arr
     return df
+
+
+def add_off_trend_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Append per-patient off-based trend features to *df*.
+
+    Unlike ``add_patient_trend_features``, this function uses the **observed**
+    ``off`` score (biased MDS-UPDRS) instead of ``target`` (unbiased).  Since
+    ``off`` is available for all visits including Kaggle test patients, these
+    features are safe for deployment and produce an honest CV estimate.
+
+    For each visit i of a patient, fits:
+      - Linear OLS(off ~ disease_duration) on the i-1 prior visits
+      - Quadratic OLS(off ~ disease_duration + disease_duration^2) on ≥3 priors
+
+    Outputs:
+      ``lin_pred_off``   : linear prediction of `off` at visit i
+      ``off_slope``      : per-patient slope of off vs disease_duration
+      ``off_intercept``  : per-patient intercept
+      ``quad_pred_off``  : quadratic prediction of `off` at visit i (NaN if <3)
+      ``prev_off_resid`` : off[i-1] - lin_pred_off[i-1] (correction signal)
+
+    All outputs are NaN for visit_rank < 2 (insufficient history); HGBR/LightGBM
+    route NaN as a separate branch learned during training.
+
+    Parameters
+    ----------
+    df :
+        DataFrame processed by ``build_features``, sorted by patient then age.
+
+    Returns
+    -------
+    pd.DataFrame
+        *df* with the five new columns appended.
+    """
+    df = df.copy()
+    n = len(df)
+
+    lin_pred   = np.full(n, np.nan)
+    slope_arr  = np.full(n, np.nan)
+    icept_arr  = np.full(n, np.nan)
+    quad_pred  = np.full(n, np.nan)
+    off_resid  = np.full(n, np.nan)
+
+    dd   = df["disease_duration"].fillna(0).values
+    offs = df["off"].values
+    pids = df["patient_id"].values
+
+    pid_indices: dict[str, list[int]] = defaultdict(list)
+    for i, pid in enumerate(pids):
+        pid_indices[pid].append(i)
+
+    for pid, idxs in pid_indices.items():
+        idxs_sorted = sorted(idxs, key=lambda i: dd[i])
+
+        # Cache linear predictions for prev_off_resid computation
+        prev_lin: dict[int, float] = {}
+
+        for j, i in enumerate(idxs_sorted):
+            if j < 2:
+                continue
+            prior_x = dd[idxs_sorted[:j]]
+            prior_y = offs[idxs_sorted[:j]]
+            valid   = np.isfinite(prior_x) & np.isfinite(prior_y)
+            if valid.sum() < 2:
+                continue
+            px, py = prior_x[valid], prior_y[valid]
+
+            # Linear OLS
+            var_x = np.var(px)
+            if var_x < 1e-10:
+                continue
+            slope     = np.cov(px, py)[0, 1] / var_x
+            intercept = py.mean() - slope * px.mean()
+            pred_i    = slope * dd[i] + intercept
+
+            slope_arr[i] = slope
+            icept_arr[i] = intercept
+            lin_pred[i]  = pred_i
+            prev_lin[i]  = pred_i  # store for next visit's resid
+
+            # prev_off_resid: off[i-1] - lin_pred[i-1]
+            prev_idx = idxs_sorted[j - 1]
+            if prev_idx in prev_lin and np.isfinite(offs[prev_idx]):
+                off_resid[i] = offs[prev_idx] - prev_lin[prev_idx]
+
+            # Quadratic OLS (requires ≥3 valid points)
+            if valid.sum() >= 3:
+                px2 = np.column_stack([px, px**2])
+                # Least-squares via normal equations
+                A = np.column_stack([np.ones(len(px)), px2])
+                try:
+                    coeffs, *_ = np.linalg.lstsq(A, py, rcond=None)
+                    quad_pred[i] = coeffs[0] + coeffs[1] * dd[i] + coeffs[2] * dd[i] ** 2
+                except np.linalg.LinAlgError:
+                    pass
+
+    df["lin_pred_off"]   = lin_pred
+    df["off_slope"]      = slope_arr
+    df["off_intercept"]  = icept_arr
+    df["quad_pred_off"]  = quad_pred
+    df["prev_off_resid"] = off_resid
+    return df
