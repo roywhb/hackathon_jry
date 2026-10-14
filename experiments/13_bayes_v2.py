@@ -15,6 +15,7 @@
 
 # %% Imports
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +26,20 @@ from sklearn.model_selection import GroupKFold
 from skore import evaluate
 
 from parkinson.curve import BayesCurveRegressor
+
+# Write all output to log file AND stdout simultaneously
+Path("logs").mkdir(exist_ok=True)
+_log = open("logs/exp13_bayes_v2.log", "w", buffering=1, encoding="utf-8")
+
+class _Tee:
+    def __init__(self, *streams): self._s = streams
+    def write(self, d):
+        for s in self._s: s.write(d)
+    def flush(self):
+        for s in self._s: s.flush()
+
+sys.stdout = _Tee(sys.__stdout__, _log)
+sys.stderr = _Tee(sys.__stderr__, _log)
 
 # %% Load
 X_train = pd.read_csv("data/X_train.csv")
